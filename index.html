@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#121212">
+
 <title>SlitCam</title>
 <style>
   :root { color-scheme: dark; --bg:#121212; --panel:#1b1b1e; --stage:#0b0b0c; --fg:#e6e6e6;
@@ -43,6 +44,8 @@
   #bar .inline { display: flex; align-items: center; gap: 6px; }
   #bar .inline label { color: var(--muted); }
   #bar .inline input[type=number] { width: 5em; }
+  #btnFull { margin-left: auto; }
+  #btnFull + #btnOpts { margin-left: 0; }
   #btnOpts { margin-left: auto; }
 
   /* pannello opzioni: comprimibile */
@@ -107,6 +110,7 @@
     <input id="numFascia" type="number" inputmode="numeric" min="1" max="200" step="1" value="1" title="Scrivi il valore e premi Invio">
     <button id="btnFPlus" class="step" title="Fascia +1" aria-label="Fascia più uno">+</button>
   </div>
+  <button id="btnFull" title="Schermo intero" aria-label="Schermo intero" hidden>⛶</button>
   <button id="btnOpts" aria-expanded="true" aria-controls="opts">Opzioni ▴</button>
 </header>
 
@@ -199,6 +203,9 @@
       </select></div></div>
     <div class="row" id="rowAutoVid"><label for="chkAutoVid">Video automatico</label>
       <div class="ctl"><label><input id="chkAutoVid" type="checkbox">registra con l'acquisizione</label></div></div>
+    <div class="row" id="rowMid"><label for="chkMid">Foto fessura</label>
+      <div class="ctl"><label><input id="chkMid" type="checkbox">salva a metà acquisizione</label></div></div>
+    <div class="hint">La foto mostra la camera con la riga di acquisizione evidenziata, in un file a parte (nome …_fessura).</div>
     <div class="row"><label>Parametri</label>
       <div class="ctl btns"><button id="btnExport">Esporta</button><button id="btnImport">Importa</button></div></div>
     <div class="hint">Il PNG/JPEG salvato contiene i dpi e i parametri usati: importandolo si ripete l'acquisizione.</div>
@@ -247,7 +254,7 @@
   <canvas id="pip" hidden></canvas>
   <div id="fillbar"><i></i></div>
 </main>
-<footer id="status">Pronto. Premi Avvia per attivare la fotocamera. Scorciatoie: spazio = avvia/arresta, s = salva, c = cancella, e/r = fascia, d/f = tempo, v = vista.</footer>
+<footer id="status">Pronto. Premi Avvia per attivare la fotocamera. Scorciatoie: spazio = avvia/arresta, s = salva, c = cancella, e/r = fascia, d/f = tempo, v = vista, b = tono, g = schermo intero.</footer>
 <video id="cam" playsinline muted></video>
 
 <script>
@@ -277,6 +284,7 @@
     torch: $('btnTorch'), secCam: $('secCam'), camMsg: $('camMsg'),
     mirror: $('chkMirror'), once: $('chkOnce'), pipOn: $('chkPip'),
     vbar: $('vbar'), vFit: $('vFit'), vTail: $('vTail'), v11: $('v11'), fillbar: $('fillbar'),
+    mid: $('chkMid'), btnFull: $('btnFull'),
     cm: $('numCm'), dpi: $('numDpi'), printInfo: $('printInfo'), auto: $('chkAuto'), vq: $('selVq'),
     autoVid: $('chkAutoVid'), vRec: $('vRec'), btnExport: $('btnExport'), btnImport: $('btnImport'), fileParams: $('fileParams'),
     vTone: $('vTone'), toneOv: $('toneOv'), ovRange: $('ovRange'), ovOut: $('ovOut'), ovLabel: $('ovLabel')
@@ -301,6 +309,7 @@
   let ringCol = true, ringRev = false;   // orientamento dell'immagine contenuta nel buffer
   let dirty = false;                // la vista va ridisegnata
   let wakeLock = null;
+  let midDone = false;              // la foto della fessura di questa passata è già stata salvata
   let saving = false, autoFull = false, autoCount = 0;   // salvataggio automatico (modo installazione)
   let rec = null;                   // registrazione video in corso
 
@@ -335,7 +344,7 @@
       fascia: ui.fascia.value, bg: ui.bg.value, fmt: ui.fmt.value, quality: ui.quality.value,
       cam: camPref, opts: !ui.opts.hidden, mirror: ui.mirror.checked, once: ui.once.checked,
       pip: ui.pipOn.checked, view: viewMode === 'tail' ? 'tail' : 'fit', tone: { ...tone },
-      dpi: ui.dpi.value, vq: ui.vq.value, autoVid: ui.autoVid.checked, auto: ui.auto.checked
+      dpi: ui.dpi.value, vq: ui.vq.value, autoVid: ui.autoVid.checked, auto: ui.auto.checked, mid: ui.mid.checked
     });
   }
   let prefTimer = 0;
@@ -503,6 +512,7 @@
     wrapNotified = false;
     passDone = false;
     autoFull = false;
+    midDone = false;
     hasContent = false;
     dirty = true;
   }
@@ -831,6 +841,7 @@
       lastShift = (T > 0 && now - lastShift < 2 * T) ? lastShift + T : now;
       step(src, sw, sh);
     }
+    if (ui.mid.checked && !midDone && hasContent && filled >= ringLen() / 2) { midDone = true; captureMid(src, sw, sh, getFascia()); }
     if (autoFull && !saving) autoSaveCycle();
     if (passDone) {
       passDone = false;
@@ -1658,6 +1669,55 @@
   ui.fileParams.addEventListener('change', () => { const f = ui.fileParams.files[0]; ui.fileParams.value = ''; importParams(f); });
   ui.auto.addEventListener('change', syncAuto);
 
+  // ---- foto della fessura: la camera con la riga di acquisizione, salvata a metà dell'immagine ----------
+  // Si scatta una sola volta per passata (dopo Cancella o a ogni ripartenza automatica), con il tono scelto.
+  function captureMid(src, sw, sh, f) {
+    const c = document.createElement('canvas');
+    c.width = sw; c.height = sh;
+    const g = c.getContext('2d');
+    drawToned(g, { x: 0, y: 0, w: sw, h: sh }, () => g.drawImage(src, 0, 0, sw, sh));
+    const lw = Math.max(2, Math.round(Math.max(sw, sh) / 700));      // bordi sempre visibili, anche con fascia di 1 px
+    if (ringCol) {
+      const x = Math.floor(sw / 2 - f / 2);
+      g.fillStyle = 'rgba(255,213,74,.30)'; g.fillRect(x, 0, f, sh);
+      g.fillStyle = '#ffd54a'; g.fillRect(x - lw, 0, lw, sh); g.fillRect(x + f, 0, lw, sh);
+    } else {
+      const y = Math.floor(sh / 2 - f / 2);
+      g.fillStyle = 'rgba(255,213,74,.30)'; g.fillRect(0, y, sw, f);
+      g.fillStyle = '#ffd54a'; g.fillRect(0, y - lw, sw, lw); g.fillRect(0, y + f, sw, lw);
+    }
+    const mime = 'image/' + ui.fmt.value;
+    const q = clamp(val(ui.quality), 10, 100) / 100;
+    const meta = paramsObject({ kind: 'fessura', size: [sw, sh] });
+    toBlob(c, mime, q).then(async (blob) => {
+      c.width = c.height = 0;
+      if (!blob) { setStatus('Foto della fessura non riuscita.', true, 6000); return; }
+      try { blob = await embedMeta(blob, dpiVal(), meta); } catch (e) { /* il file resta valido */ }
+      const name = `slitcam_${Date.now()}_fessura.${extOf(blob.type)}`;
+      downloadBlob(blob, name);
+      if (!saving) setStatus(`Foto della fessura salvata: ${name} — ${sw}×${sh}.`, false, 5000);
+    });
+  }
+
+  // ---- schermo intero -------------------------------------------------
+  const fsRoot = document.documentElement;
+  const fsReq = fsRoot.requestFullscreen || fsRoot.webkitRequestFullscreen;
+  const inFs = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+  function toggleFs() {
+    try {
+      if (inFs()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+      else { const p = fsReq.call(fsRoot); if (p && p.catch) p.catch(e => setStatus('Schermo intero non disponibile: ' + e.message, true, 5000)); }
+    } catch (e) { setStatus('Schermo intero non disponibile: ' + e.message, true, 5000); }
+  }
+  function syncFs() {
+    ui.btnFull.setAttribute('aria-pressed', String(inFs()));
+    ui.btnFull.title = inFs() ? 'Esci dallo schermo intero' : 'Schermo intero';
+  }
+  ui.btnFull.hidden = !fsReq;
+  ui.btnFull.addEventListener('click', toggleFs);
+  document.addEventListener('fullscreenchange', syncFs);
+  document.addEventListener('webkitfullscreenchange', syncFs);
+
   // ---- eventi ------------------------------------------------------------------
   ui.start.addEventListener('click', () => running ? stop() : start());
   ui.clear.addEventListener('click', () => { if (hasAlloc) { clearBuffer(); setStatus('Immagine cancellata.', false, 2500); } });
@@ -1722,6 +1782,7 @@
       case 'c': if (hasAlloc) clearBuffer(); break;
       case 'v': setViewMode(viewMode === 'fit' ? 'tail' : 'fit'); break;
       case 'b': cycleTone(); break;
+      case 'g': if (ui.btnFull.hidden) return; toggleFs(); break;
       default: return;
     }
     savePrefsSoon();
@@ -1764,6 +1825,7 @@
     setSel(ui.vq, prefs.vq);
     if (prefs.autoVid != null) ui.autoVid.checked = !!prefs.autoVid;
     if (prefs.auto != null) ui.auto.checked = !!prefs.auto;
+    if (prefs.mid != null) ui.mid.checked = !!prefs.mid;
     syncAuto();
     if (!REC_OK) { ui.vRec.hidden = true; $('rowVid').hidden = $('rowAutoVid').hidden = true; }
     readTone();
