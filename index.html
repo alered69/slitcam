@@ -132,7 +132,7 @@
         <option value="30">30</option><option value="60" selected>60</option><option value="120">120</option>
       </select></div></div>
     <div class="row"><label for="chkPip">Anteprima</label>
-      <div class="ctl"><label><input id="chkPip" type="checkbox" checked>camera con la fessura</label></div></div>
+      <div class="ctl"><label><input id="chkPip" type="checkbox" checked>camera con la fessura, attiva anche prima di Avvia</label></div></div>
     <div class="row" id="rowTorch" hidden><label>Torcia</label>
       <div class="ctl"><button id="btnTorch" aria-pressed="false">Spenta</button></div></div>
   </div>
@@ -254,7 +254,7 @@
   <canvas id="pip" hidden></canvas>
   <div id="fillbar"><i></i></div>
 </main>
-<footer id="status">Pronto. Premi Avvia per attivare la fotocamera. Scorciatoie: spazio = avvia/arresta, s = salva, c = cancella, e/r = fascia, d/f = tempo, v = vista, b = tono, g = schermo intero.</footer>
+<footer id="status">Pronto.</footer>
 <video id="cam" playsinline muted></video>
 
 <script>
@@ -292,7 +292,8 @@
 
   const hasMSTP = typeof MediaStreamTrackProcessor === 'function';   // Chrome/Edge: legge ogni frame
 
-  let running = false;
+  let running = false;              // acquisizione in corso (pulsante Arresta)
+  let live = false, liveKey = '', startSeq = 0;   // camera accesa (anteprima) e impostazioni con cui è stata aperta
   let stream = null;
   let track = null;                 // traccia video attiva
   let caps = {};                    // capacità della traccia (esposizione, zoom, ...)
@@ -768,7 +769,7 @@
     if (pip.width !== w || pip.height !== h) { pip.width = w; pip.height = h; }
   }
 
-  function syncPip() { pip.hidden = !(running && ui.pipOn.checked); }
+  function syncPip() { pip.hidden = !(live && ui.pipOn.checked); }
 
   function drawPip(src, sw, sh, f) {
     const now = performance.now();
@@ -782,7 +783,7 @@
     pctx.fillStyle = 'rgba(255,213,74,.30)';
     pctx.strokeStyle = '#ffd54a';
     pctx.lineWidth = 1;
-    if (ringCol) {
+    if (running ? ringCol : isCol()) {          // senza acquisizione segue il verso scelto nel menu
       const x = Math.floor((sw / 2 - f / 2) / sw * pw), w = Math.max(1, Math.round(f / sw * pw));
       pctx.fillRect(x, 0, w, ph);
       pctx.beginPath(); pctx.moveTo(x + .5, 0); pctx.lineTo(x + .5, ph); pctx.moveTo(x + w - .5, 0); pctx.lineTo(x + w - .5, ph); pctx.stroke();
@@ -835,6 +836,7 @@
     frames++;
     if (saving) return;                                       // salvataggio automatico in corso: pausa breve
     if (ui.pipOn.checked) drawPip(src, sw, sh, getFascia());
+    if (!running) return;                                     // solo anteprima: nessuna acquisizione
     const T = val(ui.time);
     if (now - lastShift >= T) {
       // mantiene il ritmo medio di 1000/T passi al secondo senza arrotondare al periodo del frame
@@ -854,11 +856,11 @@
   async function pumpFrames(tr, myToken) {
     const reader = new MediaStreamTrackProcessor({ track: tr }).readable.getReader();
     try {
-      while (running && myToken === token) {
+      while (live && myToken === token) {
         const { value: frame, done } = await reader.read();
         if (done) break;
         try {
-          if (running && myToken === token) onFrame(frame.timestamp / 1000, frame, frame.displayWidth, frame.displayHeight);
+          if (live && myToken === token) onFrame(frame.timestamp / 1000, frame, frame.displayWidth, frame.displayHeight);
         } finally { frame.close(); }
       }
     } catch (e) { /* flusso chiuso */ }
@@ -869,13 +871,13 @@
   function schedule(myToken) {
     if (video.requestVideoFrameCallback) {
       video.requestVideoFrameCallback((now) => {
-        if (!running || myToken !== token) return;
+        if (!live || myToken !== token) return;
         onFrame(now, video, video.videoWidth, video.videoHeight);
         schedule(myToken);
       });
     } else {
       requestAnimationFrame((now) => {
-        if (!running || myToken !== token) return;
+        if (!live || myToken !== token) return;
         if (video.readyState >= 2 && video.currentTime !== lastMediaTime) {
           lastMediaTime = video.currentTime;
           onFrame(now, video, video.videoWidth, video.videoHeight);
@@ -925,7 +927,7 @@
     wakeLock = null;
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && running) lockScreen();
+    if (document.visibilityState === 'visible' && (running || live)) lockScreen();
   });
 
   // ---- elenco fotocamere ---------------------------------------------------------
@@ -1177,14 +1179,12 @@
     }
   }
 
-  async function start() {
-    // con "una passata" un'immagine già completa non si riavvia: prima va salvata e cancellata
-    if (oncePass() && hasAlloc && filled >= ringLen() && ringCol === isCol() && ringRev === isRev()) {
-      setStatus('L\'immagine è già completa. Salvala e premi Cancella per una nuova passata.', true, 8000);
-      return;
-    }
+  const camKey = () => [ui.cam.value, ui.res.value, ui.fps.value].join('|');
+
+  // Accende la camera e avvia la lettura dei fotogrammi (anteprima con la fessura), senza acquisire.
+  async function openCamera() {
     const myToken = ++token;
-    running = false;
+    live = false;
     stopStream();
     try {
       const isMax = ui.res.value === 'max';
@@ -1197,7 +1197,7 @@
       };
       if (ui.cam.value) constraints.video.deviceId = { exact: ui.cam.value };
       const s = await openStream(constraints);
-      if (myToken !== token) { s.getTracks().forEach(t => t.stop()); return; }   // superata da un nuovo avvio/arresto
+      if (myToken !== token) { s.getTracks().forEach(t => t.stop()); return false; }   // superata da una nuova apertura/chiusura
       stream = s;
 
       track = stream.getVideoTracks()[0];
@@ -1214,44 +1214,36 @@
         resCache.set(devId, await probeResolutions(track));
         store.set(RES_KEY, Object.fromEntries(resCache));
       }
-      if (myToken !== token) return;
+      if (myToken !== token) return false;
       const found = resCache.get(devId);
       if (found.length) fillResolutions(found);
       await applyResolution(track, ui.res.value, fps);   // torna alla risoluzione scelta
-      if (myToken !== token) return;
+      if (myToken !== token) return false;
 
       caps = track.getCapabilities ? track.getCapabilities() : {};
       buildCamControls();
       await doApply();                      // rimette esposizione, zoom, ecc. dopo un riavvio
-      if (myToken !== token) return;
+      if (myToken !== token) return false;
 
       video.srcObject = stream;
       await video.play();
-      if (myToken !== token) return;
+      if (myToken !== token) return false;
       camW = video.videoWidth;
       camH = video.videoHeight;
       camFps = track.getSettings().frameRate || 0;
 
       await listCameras(track.getSettings().deviceId);   // dopo il permesso le etichette sono disponibili
+      if (myToken !== token) return false;
+      liveKey = camKey();
 
-      len = readLen();
-      ui.len.value = len;
       updateFasciaMax();
-      allocate();
       sizePip();
-      syncPrint();
-      savePrefs();
-
-      running = true;
+      live = true;
       syncPip();
-      lastShift = -Infinity;
       lastMediaTime = -1;
       frames = 0; steps = 0; statT = 0;
-      ui.start.textContent = 'Arresta';
-      ui.start.classList.add('on');
-      setStatus('Acquisizione avviata…');
       lockScreen();
-      if (ui.autoVid.checked && REC_OK && !rec) startRec(true);
+      if (!running) setStatus(`Anteprima attiva: ${camW}×${camH}. Premi Avvia per acquisire.`);
 
       if (hasMSTP) {
         // le dimensioni sono note: il video nascosto non serve più e si evita di decodificarlo due volte
@@ -1261,29 +1253,75 @@
       } else {
         schedule(myToken);
       }
+      return true;
     } catch (e) {
-      if (myToken !== token) return;
+      if (myToken !== token) return false;
+      live = false;
       running = false;
       syncPip();
       ui.start.textContent = 'Avvia';
       ui.start.classList.remove('on');
       setStatus('Impossibile accedere alla fotocamera: ' + e.message +
                 ' (serve https o localhost e il permesso della camera).', true);
+      return false;
     }
   }
 
-  function stop() {
-    running = false;
+  // Spegne la camera (e con lei anteprima e acquisizione). L'immagine resta.
+  function closeCamera() {
     token++;
-    if (rec && rec.endWithStop) stopRec();
-    stopStream();                         // spegne la fotocamera, l'immagine resta
+    live = false;
+    stopStream();
     camState.torch = false;               // la torcia si spegne con la camera
     ui.secCam.hidden = true;
     syncPip();
     unlockScreen();
+  }
+
+  async function start() {
+    // con "una passata" un'immagine già completa non si riavvia: prima va salvata e cancellata
+    if (oncePass() && hasAlloc && filled >= ringLen() && ringCol === isCol() && ringRev === isRev()) {
+      setStatus('L\'immagine è già completa. Salvala e premi Cancella per una nuova passata.', true, 8000);
+      return;
+    }
+    const mySeq = ++startSeq;
+    // l'anteprima già accesa si riusa; se camera, risoluzione o fps sono cambiati si riapre
+    if (!live || liveKey !== camKey()) {
+      if (!(await openCamera())) return;
+      if (mySeq !== startSeq) return;       // nel frattempo c'è stato Arresta o un nuovo Avvia
+    }
+
+    len = readLen();
+    ui.len.value = len;
+    updateFasciaMax();
+    allocate();
+    sizePip();
+    syncPrint();
+    savePrefs();
+
+    running = true;
+    lastShift = -Infinity;
+    lastMediaTime = -1;
+    frames = 0; steps = 0; statT = 0;
+    ui.start.textContent = 'Arresta';
+    ui.start.classList.add('on');
+    setStatus('Acquisizione avviata…');
+    lockScreen();
+    if (ui.autoVid.checked && REC_OK && !rec) startRec(true);
+  }
+
+  function stop() {
+    running = false;
+    startSeq++;
+    if (rec && rec.endWithStop) stopRec();
     ui.start.textContent = 'Avvia';
     ui.start.classList.remove('on');
-    setStatus('Arrestato. L\'immagine è conservata: puoi salvarla, cancellarla o riavviare.');
+    if (live && ui.pipOn.checked) {
+      setStatus('Arrestato. L\'immagine è conservata: puoi salvarla, cancellarla o riavviare. L\'anteprima resta attiva.');
+    } else {
+      closeCamera();                      // spegne la fotocamera, l'immagine resta
+      setStatus('Arrestato. L\'immagine è conservata: puoi salvarla, cancellarla o riavviare.');
+    }
   }
 
   // ---- salvataggio e condivisione ---------------------------------------------------
@@ -1725,7 +1763,14 @@
   ui.share.addEventListener('click', share);
   ui.camFlip.addEventListener('click', flipCamera);
   ui.btnOpts.addEventListener('click', () => setOpts(ui.opts.hidden));
-  ui.pipOn.addEventListener('change', syncPip);
+  // l'anteprima accende la camera anche senza Avvia; se la si spegne (e non si acquisisce) la camera si chiude
+  ui.pipOn.addEventListener('change', () => {
+    if (!running) {
+      if (ui.pipOn.checked && !live) openCamera();
+      else if (!ui.pipOn.checked && live) { closeCamera(); setStatus('Anteprima spenta: la camera si accende con Avvia.', false, 4000); }
+    }
+    syncPip();
+  });
 
   ui.time.addEventListener('input', syncOutputs);
   ui.quality.addEventListener('input', syncOutputs);
@@ -1744,7 +1789,7 @@
   ui.fPlus.addEventListener('click', () => { setFascia(getFascia() + 1); savePrefsSoon(); });
 
   // cambio camera, risoluzione o fps: riavvia il flusso se è attivo
-  [ui.cam, ui.res, ui.fps].forEach(el => el.addEventListener('change', () => { if (running) start(); }));
+  [ui.cam, ui.res, ui.fps].forEach(el => el.addEventListener('change', () => { if (running) start(); else if (live) openCamera(); }));
 
   ui.len.addEventListener('change', () => {
     len = readLen();
@@ -1841,6 +1886,7 @@
     sizeCanvas();
     listCameras();
     requestAnimationFrame(uiLoop);
+    if (ui.pipOn.checked && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) openCamera();   // anteprima subito attiva
   })();
 })();
 </script>
